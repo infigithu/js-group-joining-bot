@@ -1,0 +1,21 @@
+2026-12-08 19:00:18,488 | INFO | Running as @JSgroup_joining_bot — 0 group(s) configured
+2026-12-08 19:00:18,659 | INFO | Application started
+2026-12-08 19:02:04,961 | INFO | Bot status in “CWH” (chat_id=-1002565523057) is now: administrator (changed by 5817891881)
+2026-12-08 19:02:04,964 | INFO | Registered new group: CWH (-1002565523057)
+2026-12-08 19:08:01,132 | INFO | Bot status in “Verified Contests” (chat_id=-1005614636267) is now: member (changed by 5817891881)
+2026-12-08 19:08:01,416 | INFO | Bot status in “Verified Contests” (chat_id=-1005614636267) is now: administrator (changed by 5817891881)
+2026-12-08 19:08:01,417 | INFO | Registered new group: Verified Contests (-1005614636267)
+2026-12-08 19:18:26,878 | INFO | Bot status in “Khichadi Group” (chat_id=-1002375055558) is now: kicked (changed by 5817891881)
+2026-12-08 19:18:35,881 | INFO | Bot status in “Khichadi Group” (chat_id=-1002375055558) is now: administrator (changed by 5817891881)
+2026-12-08 19:18:35,883 | INFO | Registered new group: Khichadi Group (-1002375055558)
+2026-12-08 19:19:00,256 | INFO | Link created: user=7362783501 group=CWH
+2026-12-08 19:19:19,663 | INFO | Approved: user=7362783501 group=CWH
+2026-12-08 19:19:40,254 | INFO | Link created: user=7362783501 group=Khichadi Group
+2026-12-08 19:19:46,759 | INFO | Approved: user=7362783501 group=Khichadi Group
+2026-12-08 19:21:07,768 | INFO | Link created: user=7362783501 group=Verified Contests
+2026-12-08 19:21:17,234 | INFO | Approved: user=7362783501 group=Verified Contests
+2026-12-08 19:26:46,719 | INFO | Link created: user=7362783501 group=Khichadi Group
+2026-12-08 19:28:39,359 | INFO | Link created: user=7362783501 group=Khichadi Group
+2026-12-08 19:31:15,012 | INFO | Link created: user=7362783501 group=CWH
+2026-12-08 19:37:54,164 | INFO | Application is stopping. This might take a moment.
+2026-12-08 19:37:54,164 | INFO | Application.stop() complete
