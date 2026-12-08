@@ -19,6 +19,10 @@ How the limit is enforced (three layers):
 import json
 import logging
 import os
+import threading
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -79,10 +83,54 @@ STAFF_STATUSES = {ChatMember.OWNER, ChatMember.ADMINISTRATOR}
 # --------------------------------------------------------------------------- #
 # Group configuration
 # --------------------------------------------------------------------------- #
+# Optional free-database storage (Supabase REST). Set SUPABASE_URL and
+# SUPABASE_KEY to keep groups across restarts on hosts with no persistent disk.
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_KEY = os.getenv("SUPABASE_KEY", "").strip()
+USE_DB = bool(SUPABASE_URL and SUPABASE_KEY)
+
+
+def _db_request(method: str, query: str = "", body=None, extra_headers=None):
+    req = urllib.request.Request(
+        f"{SUPABASE_URL}/rest/v1/bot_state{query}",
+        data=None if body is None else json.dumps(body).encode(),
+        method=method,
+        headers={
+            "apikey": SUPABASE_KEY,
+            "Authorization": f"Bearer {SUPABASE_KEY}",
+            "Content-Type": "application/json",
+            **(extra_headers or {}),
+        },
+    )
+    with urllib.request.urlopen(req, timeout=20) as r:
+        raw = r.read()
+    return json.loads(raw) if raw else None
+
+
+def _db_load() -> dict | None:
+    rows = _db_request("GET", "?key=eq.groups&select=value")
+    return rows[0]["value"] if rows else None
+
+
+def _db_save(data: dict) -> None:
+    _db_request("POST", "?on_conflict=key", {"key": "groups", "value": data},
+                {"Prefer": "resolution=merge-duplicates,return=minimal"})
+
+
+def _local_data() -> dict:
+    return json.loads(GROUPS_PATH.read_text(encoding="utf-8"))
+
+
 def load_groups() -> list[dict]:
     """Read groups.json -> list of {"chat_id": int, "name": str}."""
-    path = GROUPS_PATH
-    data = json.loads(path.read_text(encoding="utf-8"))
+    if USE_DB:
+        data = _db_load()
+        if data is None:  # first run: seed the database from groups.json
+            data = _local_data()
+            _db_save(data)
+            log.info("Seeded database with groups from groups.json")
+    else:
+        data = _local_data()
     groups = []
     for g in data.get("groups", []):
         if not g.get("chat_id"):
@@ -447,10 +495,14 @@ async def on_member_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 # Setup helpers
 # --------------------------------------------------------------------------- #
 def save_groups() -> None:
-    path = GROUPS_PATH
-    path.write_text(json.dumps(
-        {"groups": [{"name": g["name"], "chat_id": g["chat_id"]} for g in GROUPS]},
-        indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    data = {"groups": [{"name": g["name"], "chat_id": g["chat_id"]} for g in GROUPS]}
+    if USE_DB:
+        try:
+            _db_save(data)
+        except Exception as e:  # noqa: BLE001
+            log.error("Could not save groups to database: %s", e)
+    GROUPS_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+                           encoding="utf-8")
 
 
 async def on_bot_added(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -529,10 +581,58 @@ async def post_init(app: Application) -> None:
             log.error("  ✗ %s: cannot access chat (%s)", g["chat_id"], e)
 
 
+# ---------------------------------------------------------------------------
+# Render free-tier keep-alive: tiny HTTP server + self-ping every few minutes.
+# Render sleeps a free web service after 15 min without inbound HTTP traffic.
+# Pinging our own public URL goes through Render's proxy, which counts as traffic.
+# ---------------------------------------------------------------------------
+PING_INTERVAL_SECONDS = int(os.getenv("PING_INTERVAL_SECONDS", "600"))  # 10 min
+
+
+class _HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.end_headers()
+        self.wfile.write(b"ok")
+
+    do_HEAD = do_GET
+
+    def log_message(self, *args):  # keep logs quiet
+        pass
+
+
+def _serve_health(port: int) -> None:
+    HTTPServer(("0.0.0.0", port), _HealthHandler).serve_forever()
+
+
+def _self_ping(url: str) -> None:
+    while True:
+        time.sleep(PING_INTERVAL_SECONDS)
+        try:
+            urllib.request.urlopen(url, timeout=30).read()
+            log.info("keep-alive ping ok")
+        except Exception as e:  # noqa: BLE001
+            log.warning("keep-alive ping failed: %s", e)
+
+
+def start_keepalive() -> None:
+    port = os.getenv("PORT")  # Render sets this for web services
+    if not port:
+        return  # local run: no server needed
+    threading.Thread(target=_serve_health, args=(int(port),), daemon=True).start()
+    url = os.getenv("RENDER_EXTERNAL_URL") or os.getenv("KEEPALIVE_URL")
+    if url:
+        threading.Thread(target=_self_ping, args=(url,), daemon=True).start()
+    else:
+        log.warning("RENDER_EXTERNAL_URL/KEEPALIVE_URL not set; self-ping disabled")
+
+
 def main() -> None:
     if not BOT_TOKEN:
         raise SystemExit("BOT_TOKEN missing. Put it in .env (see .env.example).")
 
+    start_keepalive()
     app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("resetlinks", reset_links))
