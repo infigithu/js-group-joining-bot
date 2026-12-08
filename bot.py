@@ -146,13 +146,12 @@ def build_menu(joined_ids: set[int]) -> InlineKeyboardMarkup:
 
 BTN_GROUPS = "📚 Groups"
 BTN_MY = "✅ My Groups"
-BTN_HELP = "ℹ️ Help"
 BTN_ADMIN = "🛠 Admin Panel"
 
 
 def main_keyboard(user_id: int) -> ReplyKeyboardMarkup:
     """Always-visible buttons under the message box."""
-    rows = [[BTN_GROUPS, BTN_MY], [BTN_HELP]]
+    rows = [[BTN_MY, BTN_GROUPS]]
     if user_id in EXEMPT_USER_IDS:
         rows.append([BTN_ADMIN])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
@@ -199,29 +198,71 @@ async def on_my_groups(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await update.message.reply_text(text, parse_mode=ParseMode.HTML)
 
 
-async def on_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text(
-        "ℹ️ <b>How it works</b>\n\n"
-        "1. Tap <b>📚 Groups</b> and pick a group.\n"
-        "2. Open your <b>personal link</b> and press <b>Request to Join</b>.\n\n"
-        f"• Limit: <b>{MAX_GROUPS} groups</b> per student\n"
-        f"• Link works only for <b>you</b> and expires in <b>{LINK_VALID_MINUTES} min</b>",
-        parse_mode=ParseMode.HTML,
+def admin_panel_content() -> tuple[str, InlineKeyboardMarkup | None]:
+    names = "\n".join(f"• {g['name']} (<code>{g['chat_id']}</code>)" for g in GROUPS) or "—"
+    text = (
+        f"🛠 <b>Admin Panel</b>\n\n<b>Groups ({len(GROUPS)}):</b>\n{names}\n\n"
+        f"Limit: <b>{MAX_GROUPS}</b> · Link validity: <b>{LINK_VALID_MINUTES} min</b>\n\n"
+        "/resetlinks — disable every group's old main link\n\n"
+        "➕ Add the bot as admin in a new group to register it."
     )
+    if GROUPS:
+        text += "\n\n🗑 Tap a button below to remove a group from the bot."
+    rows = [[InlineKeyboardButton(f"🗑 Remove {g['name']}", callback_data=f"rm:{g['chat_id']}")]
+            for g in GROUPS]
+    return text, InlineKeyboardMarkup(rows) if rows else None
 
 
 async def on_admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_user.id not in EXEMPT_USER_IDS:
         return
-    names = "\n".join(f"• {g['name']} (<code>{g['chat_id']}</code>)" for g in GROUPS) or "—"
-    await update.message.reply_text(
-        f"🛠 <b>Admin Panel</b>\n\n<b>Groups ({len(GROUPS)}):</b>\n{names}\n\n"
-        f"Limit: <b>{MAX_GROUPS}</b> · Link validity: <b>{LINK_VALID_MINUTES} min</b>\n\n"
-        "/resetlinks — disable every group's old main link\n"
-        "/chatid — run inside a group to get its ID\n"
-        "Add the bot as admin in a new group to register it.",
-        parse_mode=ParseMode.HTML,
-    )
+    text, markup = admin_panel_content()
+    await update.message.reply_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
+
+
+async def on_admin_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Remove-group buttons (admin only): rm:<chat_id> asks, rmy:<chat_id> confirms."""
+    query = update.callback_query
+    if query.from_user.id not in EXEMPT_USER_IDS:
+        await query.answer("Admins only.", show_alert=True)
+        return
+    action, _, raw = query.data.partition(":")
+    group = group_by_id(int(raw)) if raw.lstrip("-").isdigit() else None
+    if group is None:
+        await query.answer("Already removed.")
+        text, markup = admin_panel_content()
+        try:
+            await query.edit_message_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
+        except TelegramError:
+            pass
+        return
+    if action == "rm":
+        await query.answer()
+        await query.edit_message_text(
+            f"Remove <b>{group['name']}</b> from the bot's list?",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("✅ Yes, remove", callback_data=f"rmy:{group['chat_id']}"),
+                InlineKeyboardButton("✖ Cancel", callback_data="rmc"),
+            ]]))
+        return
+    GROUPS.remove(group)
+    save_groups()
+    log.info("Admin %s removed group %s (%s)", query.from_user.id, group["name"], group["chat_id"])
+    await query.answer("Removed")
+    text, markup = admin_panel_content()
+    await query.edit_message_text(f"🗑 Removed <b>{group['name']}</b>.\n\n{text}",
+                                  reply_markup=markup, parse_mode=ParseMode.HTML)
+
+
+async def on_admin_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if query.from_user.id not in EXEMPT_USER_IDS:
+        await query.answer()
+        return
+    await query.answer("Cancelled")
+    text, markup = admin_panel_content()
+    await query.edit_message_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
 
 
 async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -399,13 +440,6 @@ async def on_member_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 # --------------------------------------------------------------------------- #
 # Setup helpers
 # --------------------------------------------------------------------------- #
-async def chatid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/chatid inside a group -> shows that group's ID (for groups.json)."""
-    chat = update.effective_chat
-    await update.message.reply_text(f"Chat ID of “{chat.title or 'this chat'}”: <code>{chat.id}</code>",
-                                    parse_mode=ParseMode.HTML)
-
-
 def save_groups() -> None:
     path = BASE_DIR / "groups.json"
     path.write_text(json.dumps(
@@ -422,9 +456,23 @@ async def on_bot_added(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     log.info("Bot status in “%s” (chat_id=%s) is now: %s (changed by %s)",
              m.chat.title, m.chat.id, status, m.from_user.id)
 
+    existing = group_by_id(m.chat.id)
+    if existing and status in (ChatMember.LEFT, ChatMember.BANNED):
+        GROUPS.remove(existing)
+        save_groups()
+        log.info("Bot removed from %s (%s) -> unregistered", existing["name"], m.chat.id)
+        for admin_id in EXEMPT_USER_IDS:
+            try:
+                await context.bot.send_message(
+                    admin_id, f"🗑 Bot was removed from <b>{existing['name']}</b> — "
+                    "it is no longer in the bot's list.", parse_mode=ParseMode.HTML)
+            except TelegramError:
+                pass
+        return
+
     if status != ChatMember.ADMINISTRATOR or m.from_user.id not in EXEMPT_USER_IDS:
         return
-    if group_by_id(m.chat.id):
+    if existing:
         return
     GROUPS.append({"chat_id": m.chat.id, "name": m.chat.title or str(m.chat.id)})
     save_groups()
@@ -481,13 +529,13 @@ def main() -> None:
 
     app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("chatid", chatid))
     app.add_handler(CommandHandler("resetlinks", reset_links))
     priv = filters.ChatType.PRIVATE
     app.add_handler(MessageHandler(priv & filters.Text([BTN_GROUPS]), show_menu))
     app.add_handler(MessageHandler(priv & filters.Text([BTN_MY]), on_my_groups))
-    app.add_handler(MessageHandler(priv & filters.Text([BTN_HELP]), on_help))
     app.add_handler(MessageHandler(priv & filters.Text([BTN_ADMIN]), on_admin_panel))
+    app.add_handler(CallbackQueryHandler(on_admin_button, pattern=r"^rmy?:"))
+    app.add_handler(CallbackQueryHandler(on_admin_cancel, pattern=r"^rmc$"))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(ChatJoinRequestHandler(on_join_request))
     app.add_handler(ChatMemberHandler(on_member_update, ChatMemberHandler.CHAT_MEMBER))

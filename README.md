@@ -8,8 +8,10 @@ one-time join link. A student can be in at most 2 groups (`MAX_GROUPS`).
 2. Add the bot to **every** group as **admin** with:
    - *Invite users via link* (required)
    - *Ban users* (so it can remove people who sneak in over the limit)
-3. In each group send `/chatid` → copy the ID into `groups.json`
-   (`name` can be left empty; the group's title is used).
+3. Groups register automatically: when an admin listed in `EXEMPT_USER_IDS`
+   makes the bot admin in a group, it is saved to `groups.json` and the group
+   ID is shown in the bot's Admin Panel. (You can also add `chat_id` entries to
+   `groups.json` by hand; `name` can be left empty.)
 4. Run:
    ```
    .venv/bin/pip install -r requirements.txt   # first time only
