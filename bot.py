@@ -45,6 +45,12 @@ from telegram.ext import (
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
+# Where groups.json lives (point at a persistent volume in production).
+DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR)))
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+GROUPS_PATH = DATA_DIR / "groups.json"
+if not GROUPS_PATH.exists() and (BASE_DIR / "groups.json").exists():
+    GROUPS_PATH.write_text((BASE_DIR / "groups.json").read_text(encoding="utf-8"), encoding="utf-8")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 MAX_GROUPS = int(os.getenv("MAX_GROUPS", "2"))
@@ -75,7 +81,7 @@ STAFF_STATUSES = {ChatMember.OWNER, ChatMember.ADMINISTRATOR}
 # --------------------------------------------------------------------------- #
 def load_groups() -> list[dict]:
     """Read groups.json -> list of {"chat_id": int, "name": str}."""
-    path = BASE_DIR / "groups.json"
+    path = GROUPS_PATH
     data = json.loads(path.read_text(encoding="utf-8"))
     groups = []
     for g in data.get("groups", []):
@@ -441,7 +447,7 @@ async def on_member_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 # Setup helpers
 # --------------------------------------------------------------------------- #
 def save_groups() -> None:
-    path = BASE_DIR / "groups.json"
+    path = GROUPS_PATH
     path.write_text(json.dumps(
         {"groups": [{"name": g["name"], "chat_id": g["chat_id"]} for g in GROUPS]},
         indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
