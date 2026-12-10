@@ -1,2 +1,3 @@
 python-telegram-bot>=21,<23
 python-dotenv
+pg8000

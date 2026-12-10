@@ -89,7 +89,10 @@ STAFF_STATUSES = {ChatMember.OWNER, ChatMember.ADMINISTRATOR}
 # SUPABASE_KEY to keep groups across restarts on hosts with no persistent disk.
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY", "").strip()
-USE_DB = bool(SUPABASE_URL and SUPABASE_KEY)
+# Or a plain Postgres database (e.g. Neon): set DATABASE_URL to its connection string.
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+USE_PG = bool(DATABASE_URL)
+USE_DB = USE_PG or bool(SUPABASE_URL and SUPABASE_KEY)
 
 
 def _db_request(method: str, query: str = "", body=None, extra_headers=None):
@@ -109,12 +112,67 @@ def _db_request(method: str, query: str = "", body=None, extra_headers=None):
     return json.loads(raw) if raw else None
 
 
+def _pg_connect():
+    import ssl
+    from urllib.parse import parse_qs, unquote, urlparse
+
+    import pg8000.dbapi
+
+    u = urlparse(DATABASE_URL)
+    sslmode = parse_qs(u.query).get("sslmode", ["require"])[0]
+    return pg8000.dbapi.connect(
+        user=unquote(u.username or ""),
+        password=unquote(u.password or ""),
+        host=u.hostname,
+        port=u.port or 5432,
+        database=(u.path or "/").lstrip("/") or "postgres",
+        ssl_context=ssl.create_default_context() if sslmode != "disable" else None,
+        timeout=20,
+    )
+
+
+def _pg_load() -> dict | None:
+    conn = _pg_connect()
+    try:
+        cur = conn.cursor()
+        cur.execute("create table if not exists bot_state "
+                    "(key text primary key, value jsonb not null)")
+        cur.execute("select value from bot_state where key = %s", ("groups",))
+        row = cur.fetchone()
+        conn.commit()
+    finally:
+        conn.close()
+    if not row:
+        return None
+    return row[0] if isinstance(row[0], dict) else json.loads(row[0])
+
+
+def _pg_save(data: dict) -> None:
+    conn = _pg_connect()
+    try:
+        cur = conn.cursor()
+        cur.execute("create table if not exists bot_state "
+                    "(key text primary key, value jsonb not null)")
+        cur.execute(
+            "insert into bot_state (key, value) values (%s, %s::jsonb) "
+            "on conflict (key) do update set value = excluded.value",
+            ("groups", json.dumps(data)))
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def _db_load() -> dict | None:
+    if USE_PG:
+        return _pg_load()
     rows = _db_request("GET", "?key=eq.groups&select=value")
     return rows[0]["value"] if rows else None
 
 
 def _db_save(data: dict) -> None:
+    if USE_PG:
+        _pg_save(data)
+        return
     _db_request("POST", "?on_conflict=key", {"key": "groups", "value": data},
                 {"Prefer": "resolution=merge-duplicates,return=minimal"})
 
