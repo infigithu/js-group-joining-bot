@@ -131,13 +131,13 @@ def _pg_connect():
     )
 
 
-def _pg_load() -> dict | None:
+def _pg_load(key: str = "groups") -> dict | None:
     conn = _pg_connect()
     try:
         cur = conn.cursor()
         cur.execute("create table if not exists bot_state "
                     "(key text primary key, value jsonb not null)")
-        cur.execute("select value from bot_state where key = %s", ("groups",))
+        cur.execute("select value from bot_state where key = %s", (key,))
         row = cur.fetchone()
         conn.commit()
     finally:
@@ -147,7 +147,7 @@ def _pg_load() -> dict | None:
     return row[0] if isinstance(row[0], dict) else json.loads(row[0])
 
 
-def _pg_save(data: dict) -> None:
+def _pg_save(data: dict, key: str = "groups") -> None:
     conn = _pg_connect()
     try:
         cur = conn.cursor()
@@ -156,24 +156,24 @@ def _pg_save(data: dict) -> None:
         cur.execute(
             "insert into bot_state (key, value) values (%s, %s::jsonb) "
             "on conflict (key) do update set value = excluded.value",
-            ("groups", json.dumps(data)))
+            (key, json.dumps(data)))
         conn.commit()
     finally:
         conn.close()
 
 
-def _db_load() -> dict | None:
+def _db_load(key: str = "groups") -> dict | None:
     if USE_PG:
-        return _pg_load()
-    rows = _db_request("GET", "?key=eq.groups&select=value")
+        return _pg_load(key)
+    rows = _db_request("GET", f"?key=eq.{key}&select=value")
     return rows[0]["value"] if rows else None
 
 
-def _db_save(data: dict) -> None:
+def _db_save(data: dict, key: str = "groups") -> None:
     if USE_PG:
-        _pg_save(data)
+        _pg_save(data, key)
         return
-    _db_request("POST", "?on_conflict=key", {"key": "groups", "value": data},
+    _db_request("POST", "?on_conflict=key", {"key": key, "value": data},
                 {"Prefer": "resolution=merge-duplicates,return=minimal"})
 
 
@@ -201,6 +201,57 @@ def load_groups() -> list[dict]:
 
 
 GROUPS: list[dict] = load_groups()
+
+# --------------------------------------------------------------------------- #
+# Join statistics: students who joined a group *through this bot*
+# --------------------------------------------------------------------------- #
+JOINS_PATH = DATA_DIR / "joins.json"
+IST = timezone(timedelta(hours=5, minutes=30))  # "today" is counted in Indian time
+
+
+def load_joins() -> dict[str, dict[str, str]]:
+    """{ "<chat_id>": { "<user_id>": "<ISO time of first join via the bot>" } }"""
+    if USE_DB:
+        data = _db_load("joins")
+    else:
+        data = json.loads(JOINS_PATH.read_text(encoding="utf-8")) if JOINS_PATH.exists() else None
+    return data or {}
+
+
+JOINS: dict[str, dict[str, str]] = load_joins()
+_joins_lock = asyncio.Lock()
+
+
+def _save_joins_sync(data: dict) -> None:
+    if USE_DB:
+        _db_save(data, "joins")
+    else:
+        JOINS_PATH.write_text(json.dumps(data), encoding="utf-8")
+
+
+async def record_join(chat_id: int, user_id: int) -> None:
+    """Count a student once per group, then save without blocking the bot."""
+    users = JOINS.setdefault(str(chat_id), {})
+    if str(user_id) in users:
+        return
+    users[str(user_id)] = datetime.now(timezone.utc).isoformat()
+    async with _joins_lock:
+        snapshot = {k: dict(v) for k, v in JOINS.items()}
+        try:
+            await asyncio.to_thread(_save_joins_sync, snapshot)
+        except Exception as e:  # noqa: BLE001
+            log.error("Could not save join stats: %s", e)
+
+
+def stats_text() -> str:
+    lines = [f"• <b>{g['name']}</b>: <b>{len(JOINS.get(str(g['chat_id']), {}))}</b>"
+             for g in GROUPS]
+    total = sum(len(JOINS.get(str(g["chat_id"]), {})) for g in GROUPS)
+    return (
+        "📊 <b>Joined through this bot</b>\n\n"
+        + ("\n".join(lines) or "No groups yet.")
+        + f"\n\nTotal: <b>{total}</b>"
+    )
 
 
 def group_by_id(chat_id: int) -> dict | None:
@@ -297,13 +348,14 @@ def build_menu(joined_ids: set[int]) -> InlineKeyboardMarkup:
 BTN_GROUPS = "📚 Groups"
 BTN_MY = "✅ My Groups"
 BTN_ADMIN = "🛠 Admin Panel"
+BTN_STATS = "📊 Stats"
 
 
 def main_keyboard(user_id: int) -> ReplyKeyboardMarkup:
     """Always-visible buttons under the message box."""
     rows = [[BTN_MY, BTN_GROUPS]]
     if user_id in EXEMPT_USER_IDS:
-        rows.append([BTN_ADMIN])
+        rows.append([BTN_ADMIN, BTN_STATS])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
 
 
@@ -361,6 +413,12 @@ def admin_panel_content() -> tuple[str, InlineKeyboardMarkup | None]:
     rows = [[InlineKeyboardButton(f"🗑 Remove {g['name']}", callback_data=f"rm:{g['chat_id']}")]
             for g in GROUPS]
     return text, InlineKeyboardMarkup(rows) if rows else None
+
+
+async def on_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id not in EXEMPT_USER_IDS:
+        return
+    await update.message.reply_text(stats_text(), parse_mode=ParseMode.HTML)
 
 
 async def on_admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -552,6 +610,7 @@ async def handle_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     await req.approve()
+    await record_join(req.chat.id, user.id)
     await revoke()
     context.user_data.get("links", {}).pop(req.chat.id, None)
     await tell_user(f"🎉 You are now in <b>{group['name']}</b>. Welcome!")
@@ -752,6 +811,8 @@ def main() -> None:
     app.add_handler(MessageHandler(priv & filters.Text([BTN_GROUPS]), show_menu))
     app.add_handler(MessageHandler(priv & filters.Text([BTN_MY]), on_my_groups))
     app.add_handler(MessageHandler(priv & filters.Text([BTN_ADMIN]), on_admin_panel))
+    app.add_handler(MessageHandler(priv & filters.Text([BTN_STATS]), on_stats))
+    app.add_handler(CommandHandler("stats", on_stats, filters=priv))
     app.add_handler(CallbackQueryHandler(on_admin_button, pattern=r"^rmy?:"))
     app.add_handler(CallbackQueryHandler(on_admin_cancel, pattern=r"^rmc$"))
     app.add_handler(CallbackQueryHandler(on_button))
