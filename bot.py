@@ -16,12 +16,14 @@ How the limit is enforced (three layers):
      from that group.
 """
 
+import asyncio
 import json
 import logging
 import os
 import threading
 import time
 import urllib.request
+import weakref
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -35,7 +37,7 @@ from telegram import (
     Update,
 )
 from telegram.constants import ChatType, ParseMode
-from telegram.error import TelegramError
+from telegram.error import NetworkError, RetryAfter, TelegramError, TimedOut
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -155,9 +157,41 @@ def link_name_for(user_id: int) -> str:
 # --------------------------------------------------------------------------- #
 # Membership helpers
 # --------------------------------------------------------------------------- #
+_user_locks: "weakref.WeakValueDictionary[int, asyncio.Lock]" = weakref.WeakValueDictionary()
+
+
+def user_lock(user_id: int) -> asyncio.Lock:
+    """One lock per student. Updates run concurrently, but a single student's
+    limit checks are serialized so two simultaneous requests can't both slip
+    under the limit."""
+    lock = _user_locks.get(user_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _user_locks[user_id] = lock
+    return lock
+
+
+async def get_member_retry(bot, chat_id: int, user_id: int):
+    """get_chat_member that waits out Telegram flood limits / network blips."""
+    for attempt in range(4):
+        try:
+            return await bot.get_chat_member(chat_id, user_id)
+        except RetryAfter as e:
+            if attempt == 3:
+                raise
+            delay = e.retry_after.total_seconds() if hasattr(e.retry_after, "total_seconds") \
+                else float(e.retry_after)
+            log.warning("Flood limit on get_chat_member, waiting %.1fs", delay)
+            await asyncio.sleep(delay + 0.5)
+        except (TimedOut, NetworkError):
+            if attempt == 3:
+                raise
+            await asyncio.sleep(0.5 * (attempt + 1))
+
+
 async def is_member(bot, chat_id: int, user_id: int) -> bool:
     try:
-        m = await bot.get_chat_member(chat_id, user_id)
+        m = await get_member_retry(bot, chat_id, user_id)
     except TelegramError as e:
         log.warning("get_chat_member failed for chat %s: %s", chat_id, e)
         return False
@@ -169,21 +203,25 @@ async def is_member(bot, chat_id: int, user_id: int) -> bool:
 
 
 async def joined_groups(bot, user_id: int) -> list[dict]:
-    """All configured groups the user is currently in."""
-    return [g for g in GROUPS if await is_member(bot, g["chat_id"], user_id)]
+    """All configured groups the user is currently in (checked in parallel)."""
+    groups = list(GROUPS)
+    results = await asyncio.gather(*(is_member(bot, g["chat_id"], user_id) for g in groups))
+    return [g for g, ok in zip(groups, results) if ok]
 
 
 async def is_staff_anywhere(bot, user_id: int) -> bool:
     if user_id in EXEMPT_USER_IDS:
         return True
-    for g in GROUPS:
+
+    async def staff_in(chat_id: int) -> bool:
         try:
-            m = await bot.get_chat_member(g["chat_id"], user_id)
-            if m.status in STAFF_STATUSES:
-                return True
+            m = await get_member_retry(bot, chat_id, user_id)
+            return m.status in STAFF_STATUSES
         except TelegramError:
-            pass
-    return False
+            return False
+
+    results = await asyncio.gather(*(staff_in(g["chat_id"]) for g in list(GROUPS)))
+    return any(results)
 
 
 # --------------------------------------------------------------------------- #
@@ -340,6 +378,12 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await query.answer("This menu is outdated. Send /start again.", show_alert=True)
         return
 
+    async with user_lock(user.id):
+        await issue_link(query, context, user, group)
+
+
+async def issue_link(query, context, user, group) -> None:
+    bot = context.bot
     joined = await joined_groups(bot, user.id)
     joined_ids = {g["chat_id"] for g in joined}
 
@@ -398,6 +442,11 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def on_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    async with user_lock(update.chat_join_request.from_user.id):
+        await handle_join_request(update, context)
+
+
+async def handle_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     req = update.chat_join_request
     user = req.from_user
     group = group_by_id(req.chat.id)
@@ -473,10 +522,14 @@ async def on_member_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         return
 
     bot = context.bot
-    joined = await joined_groups(bot, user.id)
-    if len(joined) <= MAX_GROUPS or await is_staff_anywhere(bot, user.id):
-        return
+    async with user_lock(user.id):
+        joined = await joined_groups(bot, user.id)
+        if len(joined) <= MAX_GROUPS or await is_staff_anywhere(bot, user.id):
+            return
+        await remove_over_limit(bot, cm, user, group)
 
+
+async def remove_over_limit(bot, cm, user, group) -> None:
     try:
         await bot.ban_chat_member(cm.chat.id, user.id)
         await bot.unban_chat_member(cm.chat.id, user.id, only_if_banned=True)  # kick, not ban
@@ -633,7 +686,8 @@ def main() -> None:
         raise SystemExit("BOT_TOKEN missing. Put it in .env (see .env.example).")
 
     start_keepalive()
-    app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
+    app = (Application.builder().token(BOT_TOKEN).post_init(post_init)
+           .concurrent_updates(True).build())
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("resetlinks", reset_links))
     priv = filters.ChatType.PRIVATE
@@ -647,8 +701,8 @@ def main() -> None:
     app.add_handler(ChatMemberHandler(on_member_update, ChatMemberHandler.CHAT_MEMBER))
     app.add_handler(ChatMemberHandler(on_bot_added, ChatMemberHandler.MY_CHAT_MEMBER))
 
-    # Updates are processed one at a time (PTB default), so two simultaneous
-    # join requests from one student can't both slip under the limit.
+    # Updates run concurrently so one slow student doesn't block everyone.
+    # Per-student locks (user_lock) keep each student's limit checks atomic.
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
